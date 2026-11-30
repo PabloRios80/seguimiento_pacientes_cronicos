@@ -342,6 +342,15 @@ document.addEventListener("DOMContentLoaded", () => {
         // NO hacemos return — dejamos que continúe
       }
 
+      // Avisos del padrón de IAPOS (no bloquean)
+      if (mensajesDiv && (data.iapos?.padronInactivo || data.iapos?.padronCaido)) {
+        const texto = data.iapos.padronInactivo
+          ? "⚠️ El padrón de IAPOS informa al afiliado como NO activo, pero tiene un Día Preventivo en el último año. Se permite el seguimiento; verificar la afiliación."
+          : "⚠️ No se pudo consultar el padrón de IAPOS. Se continúa con los datos del último Día Preventivo.";
+        mensajesDiv.innerHTML =
+          `<div class="bg-yellow-50 border border-yellow-300 text-yellow-800 rounded-lg p-3 mb-3 text-sm font-semibold">${texto}</div>`;
+      }
+
       // Mostrar datos del paciente desde IAPOS
       if (data.iapos?.esActivo) {
         const partes = (data.iapos.nombre || "").split(",");

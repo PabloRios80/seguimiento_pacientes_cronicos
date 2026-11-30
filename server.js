@@ -15,6 +15,18 @@ const supabase = createClient(
     process.env.SUPABASE_SERVICE_KEY
 );
 
+// ── DNI: el mismo paciente puede estar guardado con o sin ceros adelante
+// (6651012 / 06651012), en la base y en el padrón de IAPOS.
+// Solo se quitan o agregan ceros a la izquierda: nunca cambia el número.
+function dniVariantes(dni) {
+    const original = String(dni == null ? '' : dni).trim();
+    const digitos = original.replace(/\D/g, '');
+    const canon = digitos.replace(/^0+/, '');
+    const set = new Set([original, digitos, canon]);
+    if (canon && canon.length < 8) set.add(canon.padStart(8, '0'));
+    return [...set].filter(Boolean);
+}
+
 // ============================================================================
 // ⚠️ CONFIGURACIÓN DE LA MIGRACIÓN
 // ============================================================================
@@ -289,9 +301,10 @@ app.post('/api/seguimiento/guardar', async (req, res) => {
             const { data: admisionHoy } = await supabase
                 .from('tablero_dia')
                 .select('id_sede_dp')
-                .eq('dni', data.paciente?.dni)
+                .in('dni', dniVariantes(data.paciente?.dni))
                 .eq('fecha', hoyLocal)
                 .not('id_sede_dp', 'is', null)
+                .limit(1)
                 .maybeSingle();
             if (admisionHoy?.id_sede_dp && admisionHoy.id_sede_dp !== 1) {
                 return res.status(403).json({
@@ -449,7 +462,7 @@ app.post('/api/seguimiento/historial', async (req, res) => {
         if (!sheet) return res.json({ success: true, historial: [] });
         await sheet.loadHeaderRow();
         const rows = await sheet.getRows();
-        const historial = rows.filter(r => String(r['DNI_Paciente']).trim() === String(dni).trim()).map(r => { const d = {}; sheet.headerValues.forEach(h => d[h] = r[h]); return d; });
+        const historial = rows.filter(r => dniVariantes(dni).includes(String(r['DNI_Paciente']).trim())).map(r => { const d = {}; sheet.headerValues.forEach(h => d[h] = r[h]); return d; });
         historial.sort((a, b) => new Date(b.Fecha_Seguimiento) - new Date(a.Fecha_Seguimiento));
         res.json({ success: true, historial });
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -462,51 +475,61 @@ app.post('/api/verificar-seguimiento', async (req, res) => {
     try {
         // 1. Verificar en IAPOS
         const fechaHoy = hoy.toISOString().split('T')[0];
-        const soapBody = `<?xml version="1.0" encoding="utf-8"?>
+        // El padrón puede tener el DNI con o sin ceros adelante: se prueban
+        // todas las formas y vale la primera que dé afiliado activo.
+        const consultarPadron = async (dniConsulta) => {
+            const soapBody = `<?xml version="1.0" encoding="utf-8"?>
         <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
             <soap:Body>
                 <BEWsValidaAfi.Execute xmlns="IAPOS_WS">
                     <Usuario>CONSULTAPDP</Usuario>
                     <Passwd>1Qaz</Passwd>
-                    <Nafiliado>${dni}</Nafiliado>
-                    <Badocnumdo>${dni}</Badocnumdo>
+                    <Nafiliado>${dniConsulta}</Nafiliado>
+                    <Badocnumdo>${dniConsulta}</Badocnumdo>
                     <Tidocodigo_de_documento>96</Tidocodigo_de_documento>
                     <Ogorcodigo>1</Ogorcodigo>
                     <Fechpresta>${fechaHoy}</Fechpresta>
                 </BEWsValidaAfi.Execute>
             </soap:Body>
         </soap:Envelope>`;
-
-        let datosIAPOS = null;
-        try {
-            if (Date.now() < padronPausadoHasta) throw new Error('Padrón IAPOS en pausa por falla reciente');
             const iaposRes = await axios.post(
                 'https://aswe.santafe.gov.ar/iapos-sw-srvt/servlet/abewsvalidaafi',
                 soapBody,
                 { headers: { 'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': 'IAPOS_WSaction/ABEWSVALIDAAFI.Execute' }, timeout: 4000 }
             );
-            const xml = iaposRes.data;
+            const xml = String(iaposRes.data || '');
             const getValor = (tag) => {
                 const match = xml.match(new RegExp(`<${tag}[^>]*>([^<]+)<\/${tag}>`));
                 return match ? match[1].trim() : null;
             };
-            datosIAPOS = {
+            return {
                 esActivo: getValor('Estado') === 'A',
                 nombre: getValor('Apenom'),
                 edad: getValor('Edad'),
                 sexo: getValor('Sexo'),
                 localidad: getValor('Localidad')
             };
+        };
+
+        let datosIAPOS = null;
+        try {
+            if (Date.now() < padronPausadoHasta) throw new Error('Padrón IAPOS en pausa por falla reciente');
+            for (const variante of dniVariantes(dni)) {
+                const r = await consultarPadron(variante);
+                if (r.esActivo) { datosIAPOS = r; break; }
+                if (!datosIAPOS) datosIAPOS = r; // se guarda la primera respuesta "no activo"
+            }
         } catch (e) {
             console.error('Error IAPOS:', e.message);
             if (!String(e.message).includes('en pausa')) padronPausadoHasta = Date.now() + 5 * 60 * 1000;
+            if (datosIAPOS && !datosIAPOS.esActivo) datosIAPOS = null; // respuesta incompleta: se trata como padrón caído
         }
 
         // 2. Buscar historial DP en Supabase
         const { data: historialDP } = await supabase
             .from('historial_dia_preventivo')
             .select('*')
-            .eq('dni', dni)
+            .in('dni', dniVariantes(dni))
             .in('tipo', ['Adultos', 'Pediatria'])
             .order('fechax', { ascending: false });
 
@@ -515,16 +538,20 @@ app.post('/api/verificar-seguimiento', async (req, res) => {
         // 2b. Si el padrón de IAPOS no respondió, NO trabamos al médico:
         // se continúa con los datos propios (hoja de vida / último DP),
         // igual que en hoja de vida y en los cierres.
-        if (!datosIAPOS) {
+        // Lo mismo si el padrón dice "no activo" pero el paciente tiene un
+        // DP del último año: se deja continuar y el front muestra un aviso.
+        const padronInactivoConDP = !!(datosIAPOS && !datosIAPOS.esActivo && ultimoDP &&
+            (hoy - new Date(ultimoDP.fechax)) <= 366 * 24 * 60 * 60 * 1000);
+        if (!datosIAPOS || padronInactivoConDP) {
             let propio = null;
             try {
                 const [{ data: adulto }, { data: menores }] = await Promise.all([
                     supabase.from('afiliados')
                         .select('apellido, nombre, edad, fecha_nacimiento, sexo_biologico')
-                        .eq('dni', dni).maybeSingle(),
+                        .in('dni', dniVariantes(dni)).limit(1).maybeSingle(),
                     supabase.from('afiliados_menores')
                         .select('apellido, nombre, edad, fecha_nacimiento, sexo_biologico')
-                        .eq('dni', dni).order('fecha_carga', { ascending: false }).limit(1),
+                        .in('dni', dniVariantes(dni)).order('fecha_carga', { ascending: false }).limit(1),
                 ]);
                 propio = adulto || (menores || [])[0] || null;
             } catch (e2) {
@@ -555,7 +582,8 @@ app.post('/api/verificar-seguimiento', async (req, res) => {
 
             datosIAPOS = {
                 esActivo: true,
-                padronCaido: true,
+                padronCaido: !datosIAPOS,
+                padronInactivo: padronInactivoConDP,
                 nombre,
                 edad,          // si es null, el front usa la edad del último DP
                 sexo,          // si es null, el front usa el sexo del último DP
@@ -585,7 +613,7 @@ app.post('/api/verificar-seguimiento', async (req, res) => {
             const { data: seguimientos } = await supabase
                 .from('seguimiento_cronicos')
                 .select('id')
-                .eq('dni_paciente', dni)
+                .in('dni_paciente', dniVariantes(dni))
                 .gte('created_at', ultimoDP.fechax);
             cantSeguimientos = seguimientos?.length || 0;
 
@@ -599,7 +627,7 @@ app.post('/api/verificar-seguimiento', async (req, res) => {
         const { data: estudios } = await supabase
             .from('practicas_autorizadas')
             .select('*')
-            .eq('dni', dni)
+            .in('dni', dniVariantes(dni))
             .eq('estado', 'REALIZADA');
 
         // 6. Alertas clínicas
