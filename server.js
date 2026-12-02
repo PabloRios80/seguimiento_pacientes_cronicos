@@ -17,13 +17,15 @@ const supabase = createClient(
 
 // ── DNI: el mismo paciente puede estar guardado con o sin ceros adelante
 // (6651012 / 06651012), en la base y en el padrón de IAPOS.
-// Solo se quitan o agregan ceros a la izquierda: nunca cambia el número.
+// Solo se quitan o agregan ceros o la letra F/M a la izquierda: nunca cambia el número.
 function dniVariantes(dni) {
     const original = String(dni == null ? '' : dni).trim();
     const digitos = original.replace(/\D/g, '');
     const canon = digitos.replace(/^0+/, '');
     const set = new Set([original, digitos, canon]);
     if (canon && canon.length < 8) set.add(canon.padStart(8, '0'));
+    // Documentos viejos (LC/LE) guardados con letra adelante: F6287228 / M6287228.
+    if (canon) { set.add('F' + canon); set.add('M' + canon); }
     return [...set].filter(Boolean);
 }
 
