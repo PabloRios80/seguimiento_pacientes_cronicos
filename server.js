@@ -528,12 +528,17 @@ app.post('/api/verificar-seguimiento', async (req, res) => {
         }
 
         // 2. Buscar historial DP en Supabase
-        const { data: historialDP } = await supabase
+        // Vale cualquier cierre de DP (Adultos o Pediátrico; en la base el
+        // pediátrico figura como 'Pediatrico'), incluso si quedó sin tipo.
+        // Los cierres anulados o reemplazados por una corrección no cuentan.
+        const { data: historialDPCrudo } = await supabase
             .from('historial_dia_preventivo')
             .select('*')
             .in('dni', dniVariantes(dni))
-            .in('tipo', ['Adultos', 'Pediatria'])
+            .or('tipo.is.null,tipo.in.(Adultos,Pediatria,Pediatrico)')
             .order('fechax', { ascending: false });
+        const historialDP = (historialDPCrudo || []).filter(h =>
+            !h.estado_registro || h.estado_registro === 'activo');
 
         const ultimoDP = historialDP?.[0] || null;
 
